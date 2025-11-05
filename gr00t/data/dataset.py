@@ -380,6 +380,8 @@ class LeRobotSingleDataset(Dataset):
                 assert isinstance(state_action_meta, LeRobotStateActionMetadata)
                 le_modality = state_action_meta.original_key
                 for stat_name in le_statistics[le_modality]:
+                    if(stat_name == 'count'):
+                        continue
                     indices = np.arange(
                         state_action_meta.start,
                         state_action_meta.end,
@@ -398,16 +400,36 @@ class LeRobotSingleDataset(Dataset):
 
     def _get_trajectories(self) -> tuple[np.ndarray, np.ndarray]:
         """Get the trajectories in the dataset."""
-        # Get trajectory lengths, IDs, and whitelist from dataset metadata
-        episode_path = self.dataset_path / LE_ROBOT_EPISODE_FILENAME
-        with open(episode_path, "r") as f:
-            episode_metadata = [json.loads(line) for line in f]
+    
+        # Import necessary functions for v3.0 format
+        from lerobot.datasets.utils import load_episodes
+    
+        # Load episodes from Parquet format (v3.0)
+        # This reads from meta/episodes/chunk-*/file-*.parquet
+        episodes_dataset = load_episodes(self.dataset_path)
+    
+        # Extract trajectory IDs and lengths
         trajectory_ids = []
         trajectory_lengths = []
-        for episode in episode_metadata:
+    
+        for episode in episodes_dataset:
             trajectory_ids.append(episode["episode_index"])
             trajectory_lengths.append(episode["length"])
+    
         return np.array(trajectory_ids), np.array(trajectory_lengths)
+
+    #def _get_trajectories(self) -> tuple[np.ndarray, np.ndarray]:
+    #    """Get the trajectories in the dataset."""
+    #    # Get trajectory lengths, IDs, and whitelist from dataset metadata
+    #    episode_path = self.dataset_path / LE_ROBOT_EPISODE_FILENAME
+    #    with open(episode_path, "r") as f:
+    #        episode_metadata = [json.loads(line) for line in f]
+    #    trajectory_ids = []
+    #    trajectory_lengths = []
+    #    for episode in episode_metadata:
+    #        trajectory_ids.append(episode["episode_index"])
+    #        trajectory_lengths.append(episode["length"])
+    #    return np.array(trajectory_ids), np.array(trajectory_lengths)
 
     def _get_all_steps(self) -> list[tuple[int, int]]:
         """Get the trajectory IDs and base indices for all steps in the dataset.
@@ -479,11 +501,21 @@ class LeRobotSingleDataset(Dataset):
 
     def _get_tasks(self) -> pd.DataFrame:
         """Get the tasks for the dataset."""
-        tasks_path = self.dataset_path / LE_ROBOT_TASKS_FILENAME
-        with open(tasks_path, "r") as f:
-            tasks = [json.loads(line) for line in f]
-        df = pd.DataFrame(tasks)
-        return df.set_index("task_index")
+        from lerobot.datasets.utils import load_tasks
+    
+        # Load tasks from Parquet format (v3.0)
+        # This reads from meta/tasks.parquet
+        tasks = load_tasks(self.dataset_path)
+    
+        return tasks.set_index("task_index")
+
+    #def _get_tasks(self) -> pd.DataFrame:
+    #    """Get the tasks for the dataset."""
+    #    tasks_path = self.dataset_path / LE_ROBOT_TASKS_FILENAME
+    #    with open(tasks_path, "r") as f:
+    #        tasks = [json.loads(line) for line in f]
+    #    df = pd.DataFrame(tasks)
+    #    return df.set_index("task_index")
 
     def _check_integrity(self):
         """Use the config to check if the keys are valid and detect silent data corruption."""
@@ -575,17 +607,49 @@ class LeRobotSingleDataset(Dataset):
                 data[key] = self.get_data_by_modality(trajectory_id, modality, key, base_index)
         return data
 
+    #def get_trajectory_data(self, trajectory_id: int) -> pd.DataFrame:
+    #    """Get the data for a trajectory."""
+    #    if self.curr_traj_id == trajectory_id and self.curr_traj_data is not None:
+    #        return self.curr_traj_data
+    #    else:
+    #        chunk_index = self.get_episode_chunk(trajectory_id)
+    #        parquet_path = self.dataset_path / self.data_path_pattern.format(
+    #            chunk_index=chunk_index, file_index=trajectory_id
+    #        )
+    #        assert parquet_path.exists(), f"Parquet file not found at {parquet_path}"
+    #        return pd.read_parquet(parquet_path)
+
     def get_trajectory_data(self, trajectory_id: int) -> pd.DataFrame:
         """Get the data for a trajectory."""
         if self.curr_traj_id == trajectory_id and self.curr_traj_data is not None:
             return self.curr_traj_data
         else:
-            chunk_index = self.get_episode_chunk(trajectory_id)
+            # Load episodes metadata if not already loaded
+            if not hasattr(self, '_episodes_metadata'):
+                from lerobot.datasets.utils import load_episodes
+                self._episodes_metadata = load_episodes(self.dataset_path)
+        
+            # Get the episode metadata for this trajectory
+            episode = self._episodes_metadata[trajectory_id]
+        
+            # Extract chunk and file indices from episode metadata
+            chunk_idx = episode["data/chunk_index"]
+            file_idx = episode["data/file_index"]
+        
+            # Construct the parquet path using the correct indices
             parquet_path = self.dataset_path / self.data_path_pattern.format(
-                episode_chunk=chunk_index, episode_index=trajectory_id
+                chunk_index=chunk_idx, file_index=file_idx
             )
+        
             assert parquet_path.exists(), f"Parquet file not found at {parquet_path}"
-            return pd.read_parquet(parquet_path)
+        
+            # Load the parquet file (may contain multiple episodes)
+            df = pd.read_parquet(parquet_path)
+        
+            # Filter to only this episode's data
+            episode_data = df[df["episode_index"] == trajectory_id].copy()
+        
+            return episode_data
 
     def get_trajectory_index(self, trajectory_id: int) -> int:
         """Get the index of the trajectory in the dataset by the trajectory ID.
@@ -655,14 +719,44 @@ class LeRobotSingleDataset(Dataset):
                 raise ValueError(f"Invalid padding strategy: {padding_strategy}")
         return output
 
+#    def get_video_path(self, trajectory_id: int, key: str) -> Path:
+#        chunk_index = self.get_episode_chunk(trajectory_id)
+#        original_key = self.lerobot_modality_meta.video[key].original_key
+#        if original_key is None:
+#            original_key = key
+#        video_filename = self.video_path_pattern.format(
+#            chunk_index=chunk_index, file_index=trajectory_id, video_key=original_key
+#        )
+#        return self.dataset_path / video_filename
+
     def get_video_path(self, trajectory_id: int, key: str) -> Path:
-        chunk_index = self.get_episode_chunk(trajectory_id)
+        """Get the video path for a trajectory and camera key."""
+    
+        # Load episodes metadata if not already loaded (cache it)
+        if not hasattr(self, '_episodes_metadata'):
+            from lerobot.datasets.utils import load_episodes
+            self._episodes_metadata = load_episodes(self.dataset_path)
+    
+        # Get the episode metadata for this trajectory
+        episode = self._episodes_metadata[trajectory_id]
+    
+        # Get the original key
         original_key = self.lerobot_modality_meta.video[key].original_key
         if original_key is None:
             original_key = key
+    
+        # Extract video-specific chunk and file indices from episode metadata
+        # Videos have separate indices from data files!
+        chunk_idx = episode[f"videos/{original_key}/chunk_index"]
+        file_idx = episode[f"videos/{original_key}/file_index"]
+    
+        # Construct the video path using the correct indices
         video_filename = self.video_path_pattern.format(
-            episode_chunk=chunk_index, episode_index=trajectory_id, video_key=original_key
+            chunk_index=chunk_idx, 
+            file_index=file_idx, 
+            video_key=original_key
         )
+
         return self.dataset_path / video_filename
 
     def get_video(
@@ -831,8 +925,9 @@ class LeRobotSingleDataset(Dataset):
         if original_key is None:
             original_key = key
         for i in range(len(step_indices)):
-            task_indices.append(self.curr_traj_data[original_key][step_indices[i]].item())
-        return self.tasks.loc[task_indices]["task"].tolist()
+            task_indices.append(self.curr_traj_data[original_key].iloc[step_indices[i]].item())
+        # return self.tasks.loc[task_indices]["task"].tolist()
+        return [self.tasks.iloc[idx].name for idx in task_indices]
 
     def get_data_by_modality(
         self,
